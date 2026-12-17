@@ -40,6 +40,11 @@
  * driver's ping (ingenic_watchdog_set_count: TCSR |= 1 << 10) rely on
  * both; the 3.10 kernels clear TSR bit 16 through TSCR first.
  *
+ * X1600 (property wdt-clrz) has the same TCSR bit 10 counter clear: the
+ * Carlinkit AX1800 vendor soc_watchdog.ko feeds with TCSR |= 1 << 10, and
+ * mainline's jz4740_wdt X1600 support pings the same way.  Without it the
+ * counter is never cleared and the dog bites TDR ticks after it is opened.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -110,8 +115,10 @@ struct IngenicTcuState {
     qemu_irq irq[3];
     uint32_t extal_hz, pclk_hz;
     bool xburst2;
+    bool wdt_clrz;
 
     /* watchdog */
+    uint32_t wdt_scale;
     uint32_t tdr, tcer, tcsr;
     uint32_t wcnt;
     int64_t wbase_ns;
@@ -189,7 +196,9 @@ static void wdt_arm(IngenicTcuState *s)
         return;
     }
     timer_mod(s->wdt_timer, s->wbase_ns +
-              muldiv64(s->tdr - s->wcnt, NANOSECONDS_PER_SECOND, rate));
+              muldiv64((uint64_t)(s->tdr - s->wcnt) *
+                       (s->wdt_scale ? s->wdt_scale : 1),
+                       NANOSECONDS_PER_SECOND, rate));
 }
 
 static void wdt_timer_cb(void *opaque)
@@ -437,7 +446,7 @@ static void ingenic_tcu_write(void *opaque, hwaddr off, uint64_t val,
         break;
     case R_TCSR:
         wdt_latch(s);
-        if (s->xburst2 && (val & (1u << 10))) {
+        if ((s->xburst2 || s->wdt_clrz) && (val & (1u << 10))) {
             s->wcnt = 0;                /* counter clear */
             val &= ~(1u << 10);
         }
@@ -580,6 +589,9 @@ static const Property ingenic_tcu_props[] = {
     DEFINE_PROP_UINT32("extal-hz", IngenicTcuState, extal_hz, 24000000),
     DEFINE_PROP_UINT32("pclk-hz", IngenicTcuState, pclk_hz, 125000000),
     DEFINE_PROP_BOOL("xburst2", IngenicTcuState, xburst2, false),
+    /* TCSR bit 10 counter clear without XBurst2's TSR semantics (X1600) */
+    DEFINE_PROP_BOOL("wdt-clrz", IngenicTcuState, wdt_clrz, false),
+    DEFINE_PROP_UINT32("wdt-scale", IngenicTcuState, wdt_scale, 1),
 };
 
 static const VMStateDescription vmstate_tcu_channel = {
