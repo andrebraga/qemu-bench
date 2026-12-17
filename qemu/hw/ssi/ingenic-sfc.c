@@ -187,7 +187,15 @@ static void sfc_phase_head(IngenicSfcState *s, const SfcPhase *p)
     for (i = aw - 1; i >= 0; i--) {
         ssi_transfer(s->spi, (p->addr >> (8 * i)) & 0xff);
     }
-    for (i = 0; i < TC_DMYBITS(p->conf); i++) {
+    /*
+     * DMYBITS is the dummy count in SFC_CLK cycles (X1600 PM, TRAN_CONF
+     * 22:17 "unit: SFC_CLK cycle"), which is how both the vendor U-Boot
+     * (op->dummy.nbytes * 8) and mainline Linux (nbytes * 8 / buswidth)
+     * program it.  The SSI model shifts one byte -- 8 clocks -- per
+     * transfer, so clock the dummy out a byte at a time.  Pairs with
+     * ingenic-spinand's per-byte dummy accounting (DUMMY_CLOCKS).
+     */
+    for (i = 0; i < DIV_ROUND_UP(TC_DMYBITS(p->conf), 8); i++) {
         ssi_transfer(s->spi, 0);
     }
 }

@@ -119,6 +119,10 @@ static const SpiNandPart spinand_parts[] = {
       0x38, 0x10 },
     { "gd5f1gq5ue",   { 0xc8, 0x51, 0x00 }, 2048, 128, 64, 1024, 1,
       0x38, 0x10 },
+    /* The GigaDevice clone (original VID C8, clone reports D8) on the
+     * Carlinkit AX1800: 1 Gbit, 2048 + 64, 64 pages per block. */
+    { "gd5f1gq4ub-d8", { 0xd8, 0x91, 0x00 }, 2048, 64, 64, 1024, 1,
+      0x38, 0x10 },
 };
 
 #define FEAT_PROT   0xa
@@ -134,7 +138,13 @@ static const SpiNandPart spinand_parts[] = {
 #define CFG_ECC_EN  (1u << 4)
 #define PROT_BP     0x78
 
-#define DUMMY_CLOCKS 8
+/*
+ * Dummy for a read-from-cache, in SSI byte-transfers (8 SFC_CLK cycles each):
+ * the SPI-NAND fast-read dummy is 8 clocks = 1 byte.  Paired with the SFC
+ * model clocking DMYBITS/8 dummy bytes, this represents real byte transfers
+ * (X1600 PM DMY_BITS is in SFC_CLK cycles, not transfers).
+ */
+#define DUMMY_CLOCKS 1
 #define MAX_RAW     (4096 + 256)
 
 enum { ST_CMD, ST_ADDR, ST_DUMMY, ST_DATA, ST_IGNORE };
