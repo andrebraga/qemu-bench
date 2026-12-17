@@ -756,9 +756,125 @@ static void ingenic_nand_boot(IngenicMachineState *ims)
 #define UIMAGE_MAGIC    0x27051956
 #define UIMAGE_HDR      64
 
-/* A uImage describes its payload, but omits the size of the kernel's BSS. */
-static uint64_t ingenic_load_kernel(const char *file, hwaddr *end,
-                                    hwaddr *uimage_start)
+#define FIT_MAGIC      0xd00dfeed
+
+/* The FIT images the CatPlay kernel bundle ships: kernel-1 is the raw
+ * kernel payload (compression=none), a flat_dt image is the DTB, and a
+ * filesystem image is the initrd.  A FIT is a flat device tree: /images
+ * holds {data-size, data-offset, load, entry} nodes, /configurations
+ * names which images belong together, and U-Boot's bootm on the real
+ * dongle loads them into RAM the same way.  This path keeps the emulator
+ * honest about the bundle instead of asking the caller to extract it by
+ * hand into -kernel/-dtb/-initrd. */
+struct IngenicFitImages {
+    hwaddr kernel_phys;
+    gsize kernel_size;
+    uint64_t kernel_entry;
+    void *dtb_copy;      /* malloc'd matter from the FIT, mutated at boot */
+    gsize dtb_size;
+};
+
+static void ingenic_slice_fit(const char *file, const void *fdt,
+                              struct IngenicFitImages *out)
+{
+    const char *kernel_name, *fdt_name, *type, *comp;
+    const uint32_t *size_p, *offset_p, *load_p, *entry_p;
+    const void *data;
+    const char *default_conf, *name;
+    int images, configs, conf, node;
+    uint64_t load;
+
+    memset(out, 0, sizeof(*out));
+    if (fdt_check_header(fdt)) {
+        error_report("ingenic: %s: bad FIT header", file);
+        exit(1);
+    }
+    images = fdt_subnode_offset(fdt, 0, "images");
+    configs = fdt_subnode_offset(fdt, 0, "configurations");
+    if (images < 0 || configs < 0) {
+        error_report("ingenic: %s: FIT has no images/configurations",
+                     file);
+        exit(1);
+    }
+    default_conf = fdt_getprop(fdt, configs, "default", NULL);
+    if (!default_conf) {
+        error_report("ingenic: %s: FIT has no default configuration",
+                     file);
+        exit(1);
+    }
+    conf = fdt_subnode_offset(fdt, configs, default_conf);
+    if (conf < 0) {
+        error_report("ingenic: %s: FIT configuration %s is missing",
+                     file, default_conf);
+        exit(1);
+    }
+    kernel_name = fdt_getprop(fdt, conf, "kernel", NULL);
+    fdt_name = fdt_getprop(fdt, conf, "fdt", NULL);
+
+    for (node = fdt_first_subnode(fdt, images); node >= 0;
+         node = fdt_next_subnode(fdt, node)) {
+        name = fdt_get_name(fdt, node, NULL);
+        type = fdt_getprop(fdt, node, "type", NULL);
+        comp = fdt_getprop(fdt, node, "compression", NULL);
+        size_p = fdt_getprop(fdt, node, "data-size", NULL);
+        offset_p = fdt_getprop(fdt, node, "data-offset", NULL);
+        load_p = fdt_getprop(fdt, node, "load", NULL);
+        entry_p = fdt_getprop(fdt, node, "entry", NULL);
+        if (!type || !comp || !size_p || !offset_p) {
+            error_report("ingenic: %s: FIT image %s lacks geometry",
+                         file, name);
+            exit(1);
+        }
+        if (strcmp(comp, "none") != 0) {
+            error_report("ingenic: %s: FIT image %s compression %s not "
+                         "supported", file, name, comp);
+            exit(1);
+        }
+        data = (const uint8_t *)fdt + fdt_totalsize(fdt) +
+               fdt32_to_cpu(*offset_p);
+        if (!strcmp(type, "filesystem")) {
+            /* The rootfs carries no load: MTD_FIT_RO reads it back out
+             * of the FIT on flash, so leave it where the kernel will find
+             * it rather than copying it into RAM. */
+            continue;
+        }
+        if (!load_p) {
+            error_report("ingenic: %s: FIT image %s has no load address",
+                         file, name);
+            exit(1);
+        }
+        load = fdt32_to_cpu(*load_p);
+        if (!strcmp(type, "kernel") &&
+            (!kernel_name || !strcmp(name, kernel_name))) {
+            out->kernel_phys = cpu_mips_kseg0_to_phys(NULL, load);
+            out->kernel_size = fdt32_to_cpu(*size_p);
+            rom_add_blob_fixed("ingenic.fit.kernel", data,
+                               out->kernel_size, out->kernel_phys);
+            if (entry_p) {
+                out->kernel_entry = fdt32_to_cpu(*entry_p);
+            }
+        } else if (!strcmp(type, "flat_dt") &&
+                   (!fdt_name || !strcmp(name, fdt_name))) {
+            g_free(out->dtb_copy);
+            out->dtb_copy = g_memdup2(data, fdt32_to_cpu(*size_p));
+            out->dtb_size = fdt32_to_cpu(*size_p);
+        }
+    }
+    if (!out->kernel_phys) {
+        error_report("ingenic: %s: FIT has no kernel image", file);
+        exit(1);
+    }
+    if (out->kernel_entry == 0) {
+        out->kernel_entry = out->kernel_phys;
+    }
+}
+
+/* A uImage describes its payload, but omits the size of the kernel's BSS.
+ * `fit` is filled when the file is a FIT and the boot wants its image
+ * offsets on /chosen instead of taking a separate -dtb and -initrd. */
+static uint64_t ingenic_load_kernel(const char *file,
+                                    struct IngenicFitImages *fit,
+                                    hwaddr *end, hwaddr *uimage_start)
 {
     g_autofree uint8_t *img = NULL;
     g_autoptr(GError) gerr = NULL;
@@ -767,6 +883,8 @@ static uint64_t ingenic_load_kernel(const char *file, hwaddr *end,
     uint32_t load, ep, dlen;
     ssize_t n;
     gsize len;
+
+    memset(fit, 0, sizeof(*fit));
 
     if (load_elf(file, NULL, cpu_mips_kseg0_to_phys, NULL, &entry, NULL,
                  &high, NULL, ELFDATA2LSB, EM_MIPS, 1, 0) > 0) {
@@ -779,8 +897,14 @@ static uint64_t ingenic_load_kernel(const char *file, hwaddr *end,
                      gerr->message);
         exit(1);
     }
+    if (len >= 4 && ldl_be_p(img) == FIT_MAGIC) {
+        ingenic_slice_fit(file, img, fit);
+        *uimage_start = HWADDR_MAX;
+        *end = fit->kernel_phys + fit->kernel_size;
+        return fit->kernel_entry;
+    }
     if (len < UIMAGE_HDR || ldl_be_p(img) != UIMAGE_MAGIC) {
-        error_report("ingenic: %s is neither an ELF nor a uImage", file);
+        error_report("ingenic: %s is neither an ELF, uImage nor FIT", file);
         exit(1);
     }
     dlen = ldl_be_p(img + 12);
@@ -842,8 +966,10 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
     void *p = rom;
     size_t pos;
     uint8_t *buf;
+    struct IngenicFitImages fit;
 
-    entry = ingenic_load_kernel(ms->kernel_filename, &kend, &uimage_start);
+    entry = ingenic_load_kernel(ms->kernel_filename, &fit, &kend,
+                                &uimage_start);
 
     if (ms->initrd_filename) {
         initrd = INITRD_OFFSET;
@@ -897,14 +1023,22 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
     }
 
     args = ms->ram_size - KERNEL_ARGS_RESERVE;
-    if (ms->dtb) {
-        int dt_size, len = 0;
-        void *fdt = load_device_tree(ms->dtb, &dt_size);
+    if (fit.dtb_size || ms->dtb) {
+        int dt_size = 0, len = 0;
+        int fit_dtb = fit.dtb_size != 0;
+        void *fdt;
         const char *dtb_args;
         hwaddr dtb_pa;
 
-        if (!fdt) {
-            exit(1);
+        if (fit_dtb) {
+            dt_size = fit.dtb_size;
+            fdt = g_malloc(dt_size);
+            memcpy(fdt, fit.dtb_copy, dt_size);
+        } else {
+            fdt = load_device_tree(ms->dtb, &dt_size);
+            if (!fdt) {
+                exit(1);
+            }
         }
         qemu_fdt_add_path(fdt, "/chosen");
         dtb_args = qemu_fdt_getprop(fdt, "/chosen", "bootargs", &len, NULL);
@@ -922,7 +1056,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
         } else {
             qemu_fdt_setprop_string(fdt, "/chosen", "bootargs", cmdline);
         }
-        if (ms->initrd_filename) {
+        if (initrd) {
             qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-start", initrd);
             qemu_fdt_setprop_cell(fdt, "/chosen", "linux,initrd-end",
                                   initrd + initrd_size);
@@ -930,17 +1064,19 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
         fdt_pack(fdt);
         dt_size = fdt_totalsize(fdt);
         if (initrd || uimage_start == HWADDR_MAX) {
-            dtb_pa = ROUND_UP(initrd ? initrd + initrd_size : kend, 64 * KiB);
+            dtb_pa = fit_dtb ?
+                     (args >= dt_size ? ROUND_DOWN(args - dt_size, 64 * KiB) : 0) :
+                     ROUND_UP(initrd ? initrd + initrd_size : kend, 64 * KiB);
         } else if (uimage_start >= CAR_SIZE + dt_size) {
             /* Low KSEG0 maps the locked cache until the guest unlocks it. */
             dtb_pa = ROUND_DOWN(uimage_start - dt_size, 8);
         } else {
             /* The image occupies low RAM. Leave maximum room for its BSS. */
             dtb_pa = args >= dt_size ? ROUND_DOWN(args - dt_size, 64 * KiB) : 0;
-            if (dtb_pa < kend) {
-                error_report("ingenic: no room for DTB above the uImage");
-                exit(1);
-            }
+        }
+        if (dtb_pa < kend) {
+            error_report("ingenic: no room for DTB above the kernel");
+            exit(1);
         }
         if (dtb_pa + dt_size > args) {
             error_report("ingenic: DTB does not fit in RAM (0x%" PRIx64 " + 0x%x)",
@@ -948,7 +1084,8 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
             g_free(fdt);
             exit(1);
         }
-        rom_add_blob_fixed("ingenic.dtb", fdt, dt_size, dtb_pa);
+        rom_add_blob_fixed(fit_dtb ? "ingenic.fit.dtb-chosen" : "ingenic.dtb",
+                           fdt, dt_size, dtb_pa);
         g_free(fdt);
 
         /* UHI: a0 = -2, a1 = KSEG0(dtb); UART1 LCR 8N1 as U-Boot leaves it */
