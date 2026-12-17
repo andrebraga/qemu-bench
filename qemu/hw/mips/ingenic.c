@@ -80,6 +80,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qemu/bswap.h"
@@ -330,6 +331,10 @@ static const IngenicVariant ingenic_variants[] = {
      * with another DDR skew, so its images boot on t41zx. */
     { "t41zx", INGENIC_T41, 0x01, 0x6666 },
     { "t41a",  INGENIC_T41, 0x01, 0x4444 },
+    /* Carlinkit AX1800 (bait-and-switched V851S marketing name; the
+     * silicon is X1600). No grade codes known from the vendor
+     * SPL, which prints "DDR: AX1800 type is : DDR2". */
+    { "x1600", INGENIC_X1600, 0x01, 0 },
 };
 
 static const IngenicVariant *ingenic_variant(IngenicSoc soc, const char *name)
@@ -356,6 +361,8 @@ struct IngenicMachineState {
     int sensor_bus;                 /* sensor-bus=, or -1: the SoC's own */
     int msc0_cd;                    /* msc0-cd=, or -1: the SoC's own */
     bool auto_mem;                  /* -kernel: append mem=/rmem= if absent */
+    uint32_t cpspr;                 /* X1600 CPSPR at power-on, or -1 */
+    uint32_t wdt_scale;             /* X1600 watchdog slow-down (default 1000) */
     char *sensor1;
     DeviceState *sensor1_dev;       /* sensor1=, T40's second pipe */
     char *sensor2;
@@ -1268,8 +1275,11 @@ static void ingenic_init(MachineState *ms)
          * No hidden tlbwr shadow entries: on two cores the T40/T41 4.4
          * kernel otherwise leaves a user page translated to stale data
          */
-        object_property_set_bool(OBJECT(dev), "tlb-shadow", false,
-                                 &error_abort);
+        /* T40/T41's two-core 4.4 kernel needs tlbwr shadow entries off;
+         * X1600's single-core kernel relies on them (its KSEG2 mappings
+         * fault without). */
+        object_property_set_bool(OBJECT(dev), "tlb-shadow",
+                                 info->soc == INGENIC_X1600, &error_abort);
         /* the CCU releases the second core */
         object_property_set_bool(OBJECT(dev), "start-powered-off", i > 0,
                                  &error_abort);
@@ -1339,11 +1349,13 @@ static void ingenic_init(MachineState *ms)
     dev = cpm = qdev_new("ingenic-cpm");
     qdev_prop_set_uint32(dev, "soc", info->soc);
     qdev_prop_set_uint32(dev, "cppsr", var->cppsr);
+    qdev_prop_set_uint32(dev, "spr-poweron", ims->cpspr);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, CPM_BASE);
 
-    if (ingenic_is_xburst2(info->soc)) {
-        /* CCU + core INTC -> IP2/IP3/IP4 of each core */
+    if (info->soc == INGENIC_T40 || info->soc == INGENIC_T41) {
+        /* CCU + core INTC -> IP2/IP3/IP4 of each core.  X1600 is an
+         * XBurst2 core with the classic INTC at 0x10001000 instead. */
         ims->intc = qdev_new("ingenic-ccu");
         qdev_prop_set_uint32(ims->intc, "num-cores", ms->smp.cpus);
         sbd = SYS_BUS_DEVICE(ims->intc);
@@ -1357,9 +1369,16 @@ static void ingenic_init(MachineState *ms)
             sysbus_connect_irq(sbd, 3 * i + 1, e->irq[3]);
             sysbus_connect_irq(sbd, 3 * i + 2, e->irq[4]);
         }
-        /* global OST: the clock source; core OSTs: the ticks */
+        /* global OST: the clock source; core OSTs: the ticks.
+         * X1600's OST is the v1 layout (T2CNTH 0x1C / T2CNTL 0x20 /
+         * T2HBUF 0x24, as its vendor SPL reads), not XBurst2's. */
         dev = qdev_new("ingenic-ost");
-        qdev_prop_set_uint32(dev, "layout", 1);
+        qdev_prop_set_uint32(dev, "layout",
+                             info->soc == INGENIC_X1600 ? 0 : 1);
+        /* the vendor X1600 SPL polls the free counter with TER clear */
+        if (info->soc == INGENIC_X1600) {
+            qdev_prop_set_bit(dev, "free-run", true);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, OST_BASE);
         for (i = 0; i < ms->smp.cpus; i++) {
@@ -1381,6 +1400,9 @@ static void ingenic_init(MachineState *ms)
 
         /* system OST -> IP4 */
         dev = qdev_new("ingenic-ost");
+        if (info->soc == INGENIC_X1600) {
+            qdev_prop_set_bit(dev, "free-run", true);
+        }
         sbd = SYS_BUS_DEVICE(dev);
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, OST_BASE);
@@ -1389,7 +1411,19 @@ static void ingenic_init(MachineState *ms)
 
     /* TCU + watchdog */
     dev = qdev_new("ingenic-tcu");
-    qdev_prop_set_bit(dev, "xburst2", ingenic_is_xburst2(info->soc));
+    qdev_prop_set_bit(dev, "xburst2",
+                      info->soc == INGENIC_T40 || info->soc == INGENIC_T41);
+    if (info->soc == INGENIC_X1600) {
+        /* TCG's LZMA takes longer than the SPL's watchdog window, so
+         * stretch the watchdog period 1000x to let emulation finish.
+         * FIDELITY CAVEAT: this makes the emulator lenient about watchdog
+         * timing -- a kernel/handoff that is slow to pet or disable the
+         * WDT will survive here but could reboot-loop on real silicon,
+         * which runs the true (unscaled) period.  A clean boot here is NOT
+         * evidence of watchdog safety; verify WDT handling on hardware. */
+        qdev_prop_set_uint32(dev, "wdt-scale", ims->wdt_scale);
+        qdev_prop_set_bit(dev, "wdt-clrz", true);
+    }
     object_property_add_child(OBJECT(ims), "tcu", OBJECT(dev));
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
@@ -1449,10 +1483,15 @@ static void ingenic_init(MachineState *ms)
         qdev_set_legacy_instance_id(dev, UART_BASE + i * 0x1000, 2);
         qdev_prop_set_uint8(dev, "endianness", DEVICE_LITTLE_ENDIAN);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        /* UART0..3 on 51..48; T41's UART4 / UART5 on 57 / 56 */
+        /*
+         * UART0..3 on 51..48; T41's UART4/UART5 on 57/56.
+         * X1600's DT puts UART0..3 at 47/46/45/44 (one lower each).
+         */
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           ingenic_irq(ims, i < 4 ? IRQ_UART0 - i
-                                                  : IRQ_UART4 + 4 - i));
+                           ingenic_irq(ims, info->soc == INGENIC_X1600
+                                       ? 47 - i
+                                       : i < 4 ? IRQ_UART0 - i
+                                              : IRQ_UART4 + 4 - i));
         memory_region_add_subregion(sysmem, UART_BASE + i * 0x1000,
                                     sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
                                                            0));
@@ -2201,6 +2240,8 @@ static void ingenic_machine_instance_init(Object *obj)
     ims->sensor_bus = -1;
     ims->msc0_cd = -1;
     ims->auto_mem = true;
+    ims->cpspr = UINT32_MAX;
+    ims->wdt_scale = 1000;
 }
 
 static char *ingenic_get_msc0_cd(Object *obj, Error **errp)
@@ -2217,6 +2258,26 @@ static void ingenic_set_msc0_cd(Object *obj, const char *value, Error **errp)
         return;
     }
     INGENIC_MACHINE(obj)->msc0_cd = cd;
+}
+
+/* A uint32 machine field, opaque = its offset in IngenicMachineState */
+static void ingenic_prop_get_u32(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint32_t *p = (uint32_t *)((char *)obj + (uintptr_t)opaque);
+
+    visit_type_uint32(v, name, p, errp);
+}
+
+static void ingenic_prop_set_u32(Object *obj, Visitor *v, const char *name,
+                                 void *opaque, Error **errp)
+{
+    uint32_t *p = (uint32_t *)((char *)obj + (uintptr_t)opaque);
+    uint32_t value;
+
+    if (visit_type_uint32(v, name, &value, errp)) {
+        *p = value;
+    }
 }
 
 static bool ingenic_get_auto_mem(Object *obj, Error **errp)
@@ -2361,6 +2422,18 @@ static void ingenic_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "auto-mem",
         "-kernel: append OpenIPC mem=/rmem= when absent from -append "
         "(default on; off lets the DTB memory node size RAM)");
+    object_class_property_add(oc, "cpspr", "uint32",
+        ingenic_prop_get_u32, ingenic_prop_set_u32, NULL,
+        (void *)offsetof(IngenicMachineState, cpspr));
+    object_class_property_set_description(oc, "cpspr",
+        "X1600: CPSPR (0x10000034) at power-on, e.g. 0x4343 for the AX1800 "
+        "SPL's one-shot other-slot boot; kept across watchdog resets");
+    object_class_property_add(oc, "wdt-scale", "uint32",
+        ingenic_prop_get_u32, ingenic_prop_set_u32, NULL,
+        (void *)offsetof(IngenicMachineState, wdt_scale));
+    object_class_property_set_description(oc, "wdt-scale",
+        "X1600: stretch the watchdog period this many times (default 1000 "
+        "for TCG; 1 with -icount shift=0 for real timing)");
     object_class_property_add_str(oc, "sensor-bus",
         ingenic_get_sensor_bus, ingenic_set_sensor_bus);
     object_class_property_set_description(oc, "sensor-bus",
@@ -2513,8 +2586,17 @@ static const IngenicSocInfo ingenic_socs[] = {
         .isp = "t41", .isp_base = ISP_BASE, .vic_base = 0x13380000,
         .csi_base = 0x10023000, .dphy_base = DPHY_BASE,
         .irq_isp = 31, .irq_vic = 30,
+    }, {
+        .name = "x1600", .desc = "Ingenic X1600 (XBurst2) [AX1800]",
+        .soc = INGENIC_X1600, .cpu = MIPS_CPU_TYPE_NAME("XBurst2"),
+        .ram_default = 64 * MiB, .num_uarts = 4,
+        .gpio_ports = 4, .gpio_stride = 0x100, .gpio_shadow = 0x700, /* SDK gpio.h, vendor DT regs-offset */
+        .sfc_version = 2, .mtd_id = "jz_sfc", .nand_mtd_id = "sfc_nand",
+        .rtc_base = RTC_BASE, .max_cpus = 1, .num_i2c = 2,
+        .soc_id = 0x10002003, .prid = 0x00d00000, .l1_kib = 0,
     },
 };
+
 
 static void ingenic_machine_register_types(void)
 {
