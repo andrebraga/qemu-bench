@@ -78,6 +78,7 @@ struct IngenicOstState {
     qemu_irq irq;
     uint32_t extal_hz;
     uint32_t layout;
+    bool free_run;
 
     uint32_t tccr, ter, tfr, tmr, t1dfr;
     uint32_t t2hbuf;
@@ -98,7 +99,16 @@ static int64_t ost_now(void)
 
 static uint64_t ost_count(IngenicOstState *s, int ch)
 {
-    if (!(s->ter & (1u << ch))) {
+    /* free-run= keeps the counter advancing even while TER is clear.
+     * NB: the vendor X1600 SPL does NOT actually need this -- its only
+     * OST users are timer_init (which enables via TESR=3) and __udelay,
+     * and timer_init runs before any __udelay read, so TER is already set
+     * by the time the counter is read (confirmed by disassembly of mtd0).
+     * The flag is retained as a conservative default; whether the 4.4
+     * kernel's clocksource path needs it is unverified, and on silicon the
+     * counter is most likely TER-gated (so free-run may be a slight
+     * infidelity).  Revisit with a fidelity boot before relying on it. */
+    if (!(s->ter & (1u << ch)) && !s->free_run) {
         return s->cnt[ch];
     }
     return s->cnt[ch] + muldiv64(ost_now() - s->base_ns[ch], ost_rate(s, ch),
@@ -374,6 +384,7 @@ static void ingenic_ost_init(Object *obj)
 static const Property ingenic_ost_props[] = {
     DEFINE_PROP_UINT32("extal-hz", IngenicOstState, extal_hz, 24000000),
     DEFINE_PROP_UINT32("layout", IngenicOstState, layout, 0),
+    DEFINE_PROP_BOOL("free-run", IngenicOstState, free_run, false),
 };
 
 static const VMStateDescription vmstate_ingenic_ost = {
