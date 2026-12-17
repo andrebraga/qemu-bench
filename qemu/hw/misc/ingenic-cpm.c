@@ -107,6 +107,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicCpmState, INGENIC_CPM)
 #define CDR_BUSY27      (1u << 27)
 #define OPCR_ERCS       (1u << 2)
 #define RSR_POR         (1u << 0)
+#define RSR_WR          (1u << 1)
 
 struct IngenicCpmState {
     SysBusDevice parent_obj;
@@ -114,6 +115,8 @@ struct IngenicCpmState {
     MemoryRegion iomem;
     uint32_t soc;
     uint32_t cppsr;
+    uint32_t spr_poweron;       /* X1600 CPSPR at power-on (-1: cppsr) */
+    bool powered;               /* a reset after the first is a warm one */
     uint32_t regs[CPM_SIZE / 4];
     qemu_irq srbc_out[32];      /* "srbc": each SRBC bit's level */
 };
@@ -157,6 +160,10 @@ static const CpmReset cpm_reset_values[] = {
     /* APLL 1008, MPLL 1200, VPLL 1200 */
     [INGENIC_T41] = { 0x9A0B5510, PLL_C(83, 0, 1, 1, 3), PLL_C(99, 0, 1, 1, 3),
                       PLL_C(99, 0, 1, 1, 3), 0, 0x40000002 },
+    /* X1600 (AX1800): no vendor PLL values extracted yet; T40's are
+     * the closest XBurst2 defaults and boot the 4.4 kernel. */
+    [INGENIC_X1600] = { 0x9A0B5510, PLL_A(100, 1, 2, 1), PLL_A(100, 1, 2, 1),
+                        PLL_A(100, 1, 2, 1), PLL_A(100, 1, 2, 1), 0x40000002 },
 };
 
 static bool cpm_is_pll(IngenicCpmState *s, hwaddr off)
@@ -168,6 +175,11 @@ static bool cpm_is_pll(IngenicCpmState *s, hwaddr off)
         return true;
     case R_CPEPCR:
         return s->soc == INGENIC_T30 || s->soc == INGENIC_T40;
+    case R_CPAPACR:
+        /* X1600's CPEPCR is at 0x18 (SDK cpm.h CPM_CPEPCR, mainline
+         * x1600-cgu CGU_REG_EPLL); Linux polls its stable bit 2 at
+         * time_init, before ktime runs, so it must report lock. */
+        return s->soc == INGENIC_X1600;
     default:
         return false;
     }
@@ -305,6 +317,11 @@ static uint64_t ingenic_cpm_read(void *opaque, hwaddr off, unsigned size)
 
     if ((off & ~3) == R_CPCSR) {
         v &= ~7u;
+        /* X1600's SPL (and pm.c) poll CPCSR: bits 31:28 report the four
+         * PLLs ready, bit 0 busy.  Report the PLLs locked at once. */
+        if (s->soc == INGENIC_X1600) {
+            v |= 0xF0000000u;
+        }
     } else if ((off & ~3) == R_LCR) {
         /*
          * the power domains: bit 28 + m asks domain m off, bit 24 + m
@@ -368,6 +385,8 @@ static void ingenic_cpm_reset(DeviceState *dev)
 {
     IngenicCpmState *s = INGENIC_CPM(dev);
     const CpmReset *r = &cpm_reset_values[s->soc];
+    uint32_t spr = s->regs[R_CPPSR >> 2];
+    bool warm = s->powered;
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_CPCCR >> 2] = r->cpccr;
@@ -388,6 +407,21 @@ static void ingenic_cpm_reset(DeviceState *dev)
     s->regs[R_OPCR >> 2] = OPCR_ERCS;
     s->regs[R_RSR >> 2] = RSR_POR;
     s->regs[R_CPPSR >> 2] = s->cppsr;
+    if (s->soc == INGENIC_X1600) {
+        /*
+         * X1600's 0x34 is CPSPR, a scratch pad that survives a watchdog
+         * reset: the AX1800 SPL keeps its A/B boot-confirm state there and
+         * the vendor 4.4 reboot writes its signature there.  Every guest
+         * reset after the first is a warm (watchdog) one.
+         */
+        if (warm) {
+            s->regs[R_CPPSR >> 2] = spr;
+            s->regs[R_RSR >> 2] = RSR_WR;
+        } else if (s->spr_poweron != UINT32_MAX) {
+            s->regs[R_CPPSR >> 2] = s->spr_poweron;
+        }
+    }
+    s->powered = true;
 }
 
 static void ingenic_cpm_realize(DeviceState *dev, Error **errp)
@@ -413,6 +447,7 @@ static const Property ingenic_cpm_props[] = {
     DEFINE_PROP_UINT32("soc", IngenicCpmState, soc, INGENIC_T31),
     /* the low byte grades T10/T20/T21/T30/T31: 0x10 an L part, else 1 */
     DEFINE_PROP_UINT32("cppsr", IngenicCpmState, cppsr, 0x01),
+    DEFINE_PROP_UINT32("spr-poweron", IngenicCpmState, spr_poweron, UINT32_MAX),
 };
 
 static const VMStateDescription vmstate_ingenic_cpm = {
