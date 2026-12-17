@@ -73,6 +73,19 @@ static const DdrForce force_t40[] = {
     { PHY + 0x10C, 0xf, 0xf },
     { APB + 0x04, 1, 1 },
 };
+/* X1600 (AX1800): XBurst2 inno PHY -- calibration done at PHY+0x108
+ * bit 3 as on T40, plus the older inno status bits. */
+static const DdrForce force_x1600[] = {
+    { PHY + 0x108, 1u << 3, 1u << 3 },
+    { PHY + 0x10C, 0xf, 0xf },
+    { APB + 0x04, 1, 1 },
+    { PHY + 0xC8, 1u << 3, 1u << 3 },
+    { PHY + 0xD0, 1u << 0, 1u << 0 },
+    { PHY + 0xCC, 0xffffffff, 3 },
+    { PHY + 0xC0, 0xffffffff, 3 },
+    { APB + 0x8C, 6, 6 },
+};
+
 static const DdrForce force_t41[] = {
     { PHY + 0x180, 1u << 2, 1u << 2 },
     { PHY + 0x184, 0xf, 3 },
@@ -94,6 +107,10 @@ static void ddr_forces(IngenicDdrState *s, const DdrForce **f, int *n)
     case INGENIC_T41:
         *f = force_t41;
         *n = ARRAY_SIZE(force_t41);
+        break;
+    case INGENIC_X1600:
+        *f = force_x1600;
+        *n = ARRAY_SIZE(force_x1600);
         break;
     default:
         *f = force_inno;
